@@ -1,6 +1,30 @@
 import axios from 'axios';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
-import { formatMetric, parseMetric } from './formatters';
+import {
+  normalizeFacebookInputUrl,
+  toMobileFacebookUrl,
+  extractGraphTarget,
+  parseMetricToken,
+  parseFacebookHtml,
+  mergeFacebookResults,
+  raceForBestFacebookResult
+} from './facebookHtmlParser';
+
+const DESKTOP_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Sec-Fetch-Dest': 'document',
+  'Sec-Fetch-Mode': 'navigate',
+  'Sec-Fetch-Site': 'none',
+  'Sec-Fetch-User': '?1',
+  'Upgrade-Insecure-Requests': '1'
+};
+
+const MOBILE_HEADERS = {
+  ...DESKTOP_HEADERS,
+  'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36'
+};
 
 /**
  * Clean and format human-readable title from Facebook URL or handle
@@ -11,15 +35,19 @@ export function extractPageNameFromUrl(inputUrl) {
 
   try {
     if (!clean.startsWith('http://') && !clean.startsWith('https://')) {
-      if (clean.includes('facebook.com') || clean.includes('fb.watch') || clean.includes('fb.me')) {
+      if (
+        clean.includes('facebook.com') ||
+        clean.includes('fb.com') ||
+        clean.includes('fb.watch') ||
+        clean.includes('fb.me')
+      ) {
         clean = `https://${clean}`;
       } else {
-        return clean.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+        return clean.replace(/^@+/, '').split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
       }
     }
 
     const parsed = new URL(clean);
-    // Remove query params like mibextid, rdid, ref
     let pathname = parsed.pathname.replace(/^\/+|\/+$/g, '');
 
     if (parsed.searchParams.has('id')) {
@@ -29,11 +57,9 @@ export function extractPageNameFromUrl(inputUrl) {
     const parts = pathname.split('/').filter(Boolean);
     if (parts.length > 0) {
       let candidate = parts[parts.length - 1];
-      // If candidate is a numeric ID (e.g. /pages/name/12345 or /share/p/12345), pick the preceding part if available
       if (/^\d+$/.test(candidate) && parts.length > 1) {
         candidate = parts[parts.length - 2];
       }
-      // If candidate is 'p', 'v', 'reel', 'share', 'posts'
       if (/^(p|v|reel|reels|share|posts|videos|watch)$/i.test(candidate) && parts.length > 2) {
         candidate = parts[parts.length - 3] || parts[0];
       }
@@ -53,7 +79,7 @@ export function extractPageNameFromUrl(inputUrl) {
     }
     return 'Facebook Page';
   } catch {
-    return clean.replace(/https?:\/\/(www\.)?(m\.)?facebook\.com\/?/i, '').replace(/[-_.]/g, ' ') || 'Facebook Page';
+    return clean.replace(/https?:\/\/(www\.|m\.|web\.)?facebook\.com\/?/i, '').replace(/[-_.]/g, ' ') || 'Facebook Page';
   }
 }
 
@@ -69,34 +95,10 @@ export function generateAvatarUrl(title) {
  * Helper to parse followers string into exact integer (e.g. "2,354", "2354", "2354 followers")
  */
 export function parseFollowerText(rawText) {
-  if (rawText === null || rawText === undefined) return 0;
-  if (typeof rawText === 'number') return Math.round(rawText);
-  const clean = String(rawText).replace(/\s+/g, ' ').trim();
-  if (!clean) return 0;
-
-  // KMB shorthand only when explicitly suffixed with K, M, or B: 48.2M, 150K
-  const kmbMatch = clean.match(/([\d.]+)\s*([KMBkmb])\b/);
-  if (kmbMatch) {
-    const val = parseFloat(kmbMatch[1]);
-    const unit = kmbMatch[2].toUpperCase();
-    if (unit === 'K') return Math.round(val * 1000);
-    if (unit === 'M') return Math.round(val * 1000000);
-    if (unit === 'B') return Math.round(val * 1000000000);
-  }
-
-  // Exact number with or without commas: e.g. "2,354" or "2354" or "2,354 followers"
-  const commaMatch = clean.match(/([\d,]+)/);
-  if (commaMatch) {
-    const num = parseInt(commaMatch[1].replace(/,/g, ''), 10);
-    if (!isNaN(num) && num >= 0) return num;
-  }
-
-  const digitMatch = clean.match(/\d+/);
-  return digitMatch ? parseInt(digitMatch[0], 10) : 0;
+  return parseMetricToken(rawText);
 }
 
-// Timeout wrapper helper to guarantee promises never hang
-function fetchWithTimeout(promise, ms = 2500) {
+function fetchWithTimeout(promise, ms = 10000) {
   let timer;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => reject(new Error('Network timeout')), ms);
@@ -106,120 +108,141 @@ function fetchWithTimeout(promise, ms = 2500) {
   });
 }
 
+async function fetchNativeHtml(url, headers, timeoutMs = 8000) {
+  const res = await fetchWithTimeout(
+    CapacitorHttp.get({
+      url,
+      headers,
+      connectTimeout: 6000,
+      readTimeout: timeoutMs
+    }),
+    timeoutMs + 1000
+  );
+  if (!res || !res.data) return '';
+  return typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+}
+
 /**
  * Fetch 100% Live Facebook Page / Profile Data
- * Uses native Android CapacitorHttp on device (bypasses CORS), or backend API in web dev
- * Strictly timed out to 2.5 seconds to prevent freezing the UI.
+ * Uses native Android CapacitorHttp on device (bypasses CORS), or backend API in web dev.
  */
 export async function fetchLiveFacebookData(inputUrl, metaToken = '') {
-  let cleanUrl = inputUrl.trim();
-  if (!cleanUrl.startsWith('http://') && !cleanUrl.startsWith('https://')) {
-    cleanUrl = `https://www.facebook.com/${cleanUrl.replace(/^@/, '')}`;
-  }
-  cleanUrl = cleanUrl.replace('m.facebook.com', 'www.facebook.com');
-
+  const cleanUrl = normalizeFacebookInputUrl(inputUrl);
   const fallbackTitle = extractPageNameFromUrl(cleanUrl);
 
   // 1. If Meta Graph API Token is configured, query official Graph API
   if (metaToken && metaToken.trim().length > 10) {
     try {
-      const handle = extractPageNameFromUrl(cleanUrl).toLowerCase().replace(/\s+/g, '');
-      const graphUrl = `https://graph.facebook.com/v19.0/${handle}?fields=name,followers_count,fan_count,picture.type(large)&access_token=${metaToken.trim()}`;
-      const res = await fetchWithTimeout(axios.get(graphUrl, { timeout: 2500 }), 2500);
-      if (res?.data) {
-        const followers = res.data.followers_count || res.data.fan_count || 0;
-        const title = res.data.name || fallbackTitle;
-        const pfp = res.data.picture?.data?.url || generateAvatarUrl(title);
-        return {
-          title,
-          followers,
-          views: 555000,
-          pfp,
-          verified: true,
-          url: cleanUrl,
-          isLive: true
-        };
+      const target = extractGraphTarget(cleanUrl);
+      if (target) {
+        const graphUrl = `https://graph.facebook.com/v19.0/${encodeURIComponent(target)}?fields=name,followers_count,fan_count,picture.type(large)&access_token=${encodeURIComponent(metaToken.trim())}`;
+        const res = await fetchWithTimeout(axios.get(graphUrl, { timeout: 7000 }), 8000);
+        if (res?.data && !res.data.error) {
+          const followers = res.data.followers_count || res.data.fan_count || 0;
+          const title = res.data.name || fallbackTitle;
+          const pfp = res.data.picture?.data?.url || generateAvatarUrl(title);
+          return {
+            accessible: true,
+            title,
+            followers,
+            views: 0,
+            pfp,
+            verified: true,
+            url: cleanUrl,
+            isLive: followers > 0
+          };
+        }
       }
     } catch (e) {
       console.warn('[Meta Graph API]:', e.message);
     }
   }
 
-  // 2. Query Facebook's official public page embed endpoint
-  const pluginUrl = `https://www.facebook.com/plugins/page.php?href=${encodeURIComponent(cleanUrl)}&show_facepile=true`;
-  let html = '';
+  // 2. Native Android platform: race mobile + desktop direct endpoints concurrently (~1.5s-4s)
+  if (Capacitor.isNativePlatform()) {
+    const isShortOrShare = /\/share\/|fb\.me|fb\.watch/i.test(cleanUrl);
+    const tasks = [];
 
-  try {
-    if (Capacitor.isNativePlatform()) {
-      // Running on Android device: CapacitorHttp executes native Java HTTP with NO CORS restrictions!
-      const res = await fetchWithTimeout(CapacitorHttp.get({
-        url: pluginUrl,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9'
-        }
-      }), 2500);
-      html = typeof res?.data === 'string' ? res.data : JSON.stringify(res?.data || '');
-    } else {
-      // In browser/dev mode: query local backend endpoint
+    if (!isShortOrShare) {
+      const mobUrl = toMobileFacebookUrl(cleanUrl);
+      tasks.push(
+        fetchNativeHtml(mobUrl, MOBILE_HEADERS, 7500).then((html) =>
+          parseFacebookHtml(html, fallbackTitle, cleanUrl)
+        )
+      );
+    }
+
+    tasks.push(
+      fetchNativeHtml(cleanUrl, DESKTOP_HEADERS, 9000).then((html) =>
+        parseFacebookHtml(html, fallbackTitle, cleanUrl)
+      )
+    );
+
+    let best = await raceForBestFacebookResult(tasks, fallbackTitle, cleanUrl);
+    if (best.followers > 0) {
+      return {
+        ...best,
+        views: 0,
+        pfp: best.pfp || generateAvatarUrl(best.title)
+      };
+    }
+
+    // 2c. Tertiary: Facebook Page Embed Plugin fallback (only if neither returned followers & wasn't noPublicCount)
+    if (!best.noPublicCount && !best.isUnavailable) {
       try {
-        const apiUrl = `/api/page-info?url=${encodeURIComponent(cleanUrl)}`;
-        const res = await fetchWithTimeout(axios.get(apiUrl, { timeout: 2000 }), 2200);
-        if (res?.data && res.data.followers > 0) {
-          return {
-            title: res.data.title || fallbackTitle,
-            followers: res.data.followers,
-            views: res.data.views || 555000,
-            pfp: res.data.pfp || generateAvatarUrl(res.data.title),
-            verified: Boolean(res.data.verified),
-            url: cleanUrl,
-            isLive: true
-          };
-        }
-      } catch {
-        // Direct browser fallback
-        const res = await fetchWithTimeout(axios.get(pluginUrl, { timeout: 2000 }), 2200);
-        html = res?.data || '';
+        const pluginUrl = `https://www.facebook.com/plugins/page.php?href=${encodeURIComponent(best.url || cleanUrl)}&show_facepile=true`;
+        const pluginHtml = await fetchNativeHtml(pluginUrl, DESKTOP_HEADERS, 5000);
+        const pluginParsed = parseFacebookHtml(pluginHtml, fallbackTitle, best.url || cleanUrl);
+        best = mergeFacebookResults(best, pluginParsed, fallbackTitle);
+      } catch (err) {
+        console.warn('[Facebook Plugin Fetch Notice]:', err.message);
+      }
+    }
+
+    return {
+      ...best,
+      views: 0,
+      pfp: best.pfp || generateAvatarUrl(best.title),
+      isLive: best.followers > 0
+    };
+  }
+
+  // 3. Browser / Dev Mode: query backend API (/api/page-info)
+  try {
+    const apiUrl = `/api/page-info?url=${encodeURIComponent(cleanUrl)}`;
+    const res = await fetchWithTimeout(axios.get(apiUrl, { timeout: 14000 }), 15000);
+    if (
+      res?.data &&
+      typeof res.data === 'object' &&
+      !Array.isArray(res.data) &&
+      !res.data.error &&
+      res.data.source !== 'simulated'
+    ) {
+      const hasFollowers = Number(res.data.followers) > 0;
+      const accessible = Boolean(res.data.accessible || hasFollowers);
+      if (hasFollowers || accessible) {
+        const title = res.data.title || fallbackTitle;
+        return {
+          accessible,
+          noPublicCount: Boolean(res.data.source === 'profile_no_public_count'),
+          title,
+          followers: Number(res.data.followers) || 0,
+          views: res.data.views || 0,
+          pfp: res.data.pfp || generateAvatarUrl(title),
+          verified: Boolean(res.data.verified),
+          url: res.data.url || cleanUrl,
+          isLive: hasFollowers
+        };
       }
     }
   } catch (err) {
-    console.warn('[Facebook Live Fetch Notice]:', err.message);
+    console.warn('[API Page Info Notice]:', err.message);
   }
 
-  if (html && html.length > 300) {
-    // 1. Page Title
-    const titleMatch = html.match(/ref=embed_page["'][^>]*>([^<]+)<\/a>/i) ||
-                       html.match(/<a[^>]*class=["'][^"']*_3-8w[^"']*["'][^>]*>([^<]+)<\/a>/i);
-    const title = titleMatch ? titleMatch[1].trim() : fallbackTitle;
-
-    // 2. Exact Live Followers / Likes count
-    const countMatch = html.match(/class=["']_1drq["'][^>]*>([^<]+)<\/div>/i) ||
-                       html.match(/([0-9.,KMB]+)\s*(?:followers|likes|people like this|people follow this)/i);
-    const followers = countMatch ? parseFollowerText(countMatch[1]) : 0;
-
-    // 3. Profile Picture
-    const imgMatch = html.match(/<img[^>]+class=["'][^"']*_1drn[^"']*["'][^>]+src=["']([^"']+)["']/i);
-    const pfp = imgMatch ? imgMatch[1].replace(/&amp;/g, '&') : generateAvatarUrl(title);
-
-    // 4. Verification Check
-    const isVerified = /aria-label=["']Verified/i.test(html) || html.includes('_5dzy');
-
-    if (followers > 0) {
-      return {
-        title,
-        followers,
-        views: 555000,
-        pfp,
-        verified: isVerified,
-        url: cleanUrl,
-        isLive: true
-      };
-    }
-  }
-
-  // Instant clean fallback
+  // Clean fallback (static/CORS-restricted web without backend)
   return {
+    accessible: false,
+    noPublicCount: false,
     title: fallbackTitle,
     followers: 0,
     views: 0,

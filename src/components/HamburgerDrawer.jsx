@@ -47,7 +47,7 @@ export default function HamburgerDrawer({
             <div className="drawer-brand-text">
               <div className="drawer-title-row">
                 <span className="drawer-title">ASI Monitor</span>
-                <span className="version-pill">v1.2.0</span>
+                <span className="version-pill">v1.2.1</span>
               </div>
               <span className="drawer-subtitle">
                 <Radio size={10} color="#00e676" style={{ display: 'inline', marginRight: '4px' }} />
@@ -213,7 +213,7 @@ export default function HamburgerDrawer({
               <span className="footer-desc">Direct live fetching with zero third-party leakage</span>
             </div>
           </div>
-          <span className="drawer-copyright">ASI Monitor v1.2.0 • AMOLED Edition</span>
+          <span className="drawer-copyright">ASI Monitor v1.2.1 • AMOLED Edition</span>
         </div>
       </div>
     </div>

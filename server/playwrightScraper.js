@@ -1,49 +1,37 @@
 import { chromium } from 'playwright';
-
-/**
- * Clean URL to valid Facebook URL
- */
-function normalizeFacebookUrl(rawUrl) {
-  let url = rawUrl.trim();
-  if (!url.startsWith('http://') && !url.startsWith('https://')) {
-    url = `https://www.facebook.com/${url.replace(/^@/, '')}`;
-  }
-  return url.replace('m.facebook.com', 'www.facebook.com');
-}
+import {
+  normalizeFacebookInputUrl,
+  parseMetricToken,
+  parseFacebookHtml
+} from '../src/utils/facebookHtmlParser.js';
 
 /**
  * Parse exact integer from raw text string
  */
 function extractExactInteger(text) {
   if (!text) return 0;
-  // Match comma-separated or plain digits right before/after followers/likes
-  const match = text.match(/([\d,]+)\s*(?:followers|likes|people follow this|people like this)/i);
+  const match = text.match(/([\d,]+(?:\.\d+)?\s*[KMBkmb]?)\s*(?:followers?|likes?|people follow this|people like this)\b/i);
   if (match && match[1]) {
-    const parsed = parseInt(match[1].replace(/,/g, ''), 10);
-    if (!isNaN(parsed) && parsed > 0) return parsed;
-  }
-  
-  // Shorthand fallback e.g. 2.4K
-  const kmbMatch = text.match(/([\d.]+)\s*([KMBkmb])\s*(?:followers|likes)/i);
-  if (kmbMatch) {
-    const val = parseFloat(kmbMatch[1]);
-    const unit = kmbMatch[2].toUpperCase();
-    if (unit === 'K') return Math.round(val * 1000);
-    if (unit === 'M') return Math.round(val * 1000000);
-    if (unit === 'B') return Math.round(val * 1000000000);
+    const parsed = parseMetricToken(match[1]);
+    if (parsed > 0) return parsed;
   }
   return 0;
 }
 
 /**
  * Scrape Facebook Page / Profile using Playwright headless browser
- * Extracts 100% accurate live followers without estimation
  */
 export async function scrapeFacebookWithPlaywright(rawUrl) {
-  const targetUrl = normalizeFacebookUrl(rawUrl);
+  const targetUrl = normalizeFacebookInputUrl(rawUrl);
   let browser = null;
 
-  try {
+  const hardTimeoutMs = 15000;
+  let hardTimer;
+  const timeoutGuard = new Promise((_, reject) => {
+    hardTimer = setTimeout(() => reject(new Error('Playwright overall timeout')), hardTimeoutMs);
+  });
+
+  const runScrape = async () => {
     browser = await chromium.launch({
       headless: true,
       args: [
@@ -58,123 +46,101 @@ export async function scrapeFacebookWithPlaywright(rawUrl) {
     const context = await browser.newContext({
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
       viewport: { width: 1280, height: 800 },
-      locale: 'en-US'
+      locale: 'en-US',
+      extraHTTPHeaders: {
+        'Accept-Language': 'en-US,en;q=0.9'
+      }
     });
 
     const page = await context.newPage();
 
-    // First try the official embed plugin URL (often loads much faster and contains exact follower text)
-    const pluginUrl = `https://www.facebook.com/plugins/page.php?href=${encodeURIComponent(targetUrl)}&show_facepile=true`;
-    
     let followers = 0;
     let title = '';
     let pfp = '';
     let verified = false;
+    let accessible = false;
+    let resolvedUrl = targetUrl;
 
+    // 1. Direct page/profile visit first (supports both Pages & personal/Pro-Mode Profiles)
     try {
-      await page.goto(pluginUrl, { waitUntil: 'domcontentloaded', timeout: 12000 });
-      
+      await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 10000 });
+      await page.waitForTimeout(800);
+
       const content = await page.content();
+      const parsed = parseFacebookHtml(content, '', page.url() || targetUrl);
 
-      // Check for title in plugin
-      const titleEl = await page.$('a._3-8w, a[href*="facebook.com"]');
-      if (titleEl) {
-        title = (await titleEl.textContent()) || '';
+      if (parsed.isUnavailable) {
+        return {
+          accessible: false,
+          title: '',
+          followers: 0,
+          pfp: '',
+          verified: false,
+          url: targetUrl,
+          isLive: false,
+          source: 'playwright'
+        };
       }
 
-      // Check for followers count in plugin
-      const countEl = await page.$('._1drq, div:has-text("followers"), div:has-text("likes")');
-      if (countEl) {
-        const text = await countEl.textContent();
-        followers = extractExactInteger(text);
+      title = parsed.title || '';
+      followers = parsed.followers || 0;
+      pfp = parsed.pfp || '';
+      verified = parsed.verified;
+      accessible = parsed.accessible;
+      resolvedUrl = parsed.url || page.url() || targetUrl;
+
+      if (followers === 0 && !parsed.noPublicCount) {
+        const bodyText = await page.innerText('body').catch(() => '');
+        followers = extractExactInteger(bodyText);
+        if (followers > 0) accessible = true;
       }
 
-      // Profile photo
-      const imgEl = await page.$('img._1drn, img[src*="fbcdn"]');
-      if (imgEl) {
-        pfp = (await imgEl.getAttribute('src')) || '';
-      }
-
-      // Verified
-      verified = content.includes('Verified') || content.includes('_5dzy');
-    } catch (pluginErr) {
-      console.warn('[Playwright Plugin Attempt]:', pluginErr.message);
-    }
-
-    // If followers were not found via plugin, attempt direct page visit with short timeout
-    if (followers === 0) {
-      try {
-        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
-        
-        // Wait briefly for client-side hydration
-        await page.waitForTimeout(1500);
-
-        // Check meta tags first (often contains exact count e.g. "12,354 likes · 2,354 talking about this")
-        const metaDesc = await page.$eval('meta[property="og:description"], meta[name="description"]', el => el.content).catch(() => '');
-        if (metaDesc) {
-          followers = extractExactInteger(metaDesc);
-        }
-
-        // Check JSON-LD
-        if (followers === 0) {
-          const jsonLd = await page.$$eval('script[type="application/ld+json"]', scripts => {
-            return scripts.map(s => {
-              try { return JSON.parse(s.textContent); } catch { return null; }
-            }).filter(Boolean);
-          }).catch(() => []);
-
-          for (const item of jsonLd) {
-            if (item.interactionStatistic) {
-              const stat = Array.isArray(item.interactionStatistic) ? item.interactionStatistic : [item.interactionStatistic];
-              for (const s of stat) {
-                if (s.userInteractionCount) {
-                  followers = Number(s.userInteractionCount) || 0;
-                  break;
-                }
-              }
-            }
-            if (item.name && !title) title = item.name;
-            if (item.image && !pfp) pfp = typeof item.image === 'string' ? item.image : item.image.url;
-          }
-        }
-
-        // Check DOM elements containing 'followers'
-        if (followers === 0) {
-          const bodyText = await page.innerText('body').catch(() => '');
-          followers = extractExactInteger(bodyText);
-        }
-
-        if (!title) {
-          title = await page.title().catch(() => '');
-          title = title.replace(/\s*\|\s*Facebook.*$/i, '').trim();
-        }
-
-        if (!pfp) {
-          pfp = await page.$eval('meta[property="og:image"]', el => el.content).catch(() => '');
-        }
-
+      if (!verified) {
         verified = await page.$eval('[aria-label*="Verified"]', () => true).catch(() => false);
-      } catch (pageErr) {
-        console.warn('[Playwright Page Attempt]:', pageErr.message);
       }
+    } catch (pageErr) {
+      console.warn('[Playwright Page Attempt]:', pageErr.message);
     }
 
-    await browser.close();
+    // 2. Fallback to official embed plugin only if direct visit yielded 0 followers and wasn't unavailable/no-count
+    if (followers === 0 && !accessible) {
+      try {
+        const pluginUrl = `https://www.facebook.com/plugins/page.php?href=${encodeURIComponent(targetUrl)}&show_facepile=true`;
+        await page.goto(pluginUrl, { waitUntil: 'domcontentloaded', timeout: 6000 });
+        const content = await page.content();
+        const parsed = parseFacebookHtml(content, '', targetUrl);
+
+        if (parsed.followers > 0) followers = parsed.followers;
+        if (!title && parsed.title) title = parsed.title;
+        if (!pfp && parsed.pfp) pfp = parsed.pfp;
+        if (parsed.verified) verified = true;
+        if (parsed.accessible) accessible = true;
+      } catch (pluginErr) {
+        console.warn('[Playwright Plugin Attempt]:', pluginErr.message);
+      }
+    }
 
     return {
-      title: title || targetUrl.replace(/https?:\/\/(www\.)?facebook\.com\/?/i, '').replace(/[-_.]/g, ' ') || 'Facebook Page',
+      accessible,
+      title,
       followers: followers > 0 ? followers : 0,
       pfp: pfp || '',
       verified,
-      url: targetUrl,
+      url: resolvedUrl,
       isLive: followers > 0,
       source: 'playwright'
     };
+  };
+
+  try {
+    return await Promise.race([runScrape(), timeoutGuard]);
   } catch (err) {
+    console.error('[Playwright Scraper Error]:', err.message);
+    return null;
+  } finally {
+    if (hardTimer) clearTimeout(hardTimer);
     if (browser) {
       await browser.close().catch(() => {});
     }
-    console.error('[Playwright Scraper Error]:', err.message);
-    return null;
   }
 }

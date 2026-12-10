@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-apk-release
+  cancel-in-progress: true
+
 jobs:
   build-apk:
     name: Build Debug APK
@@ -68,7 +72,7 @@ jobs:
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           else
-            TAG="v1.2.0"
+            TAG="v1.2.1"
           fi
           echo "tag=$TAG" >> $GITHUB_OUTPUT
 
@@ -92,17 +96,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.vars.outputs.tag }}
-          name: "ASI Monitor ${{ steps.vars.outputs.tag }} (Black AMOLED Edition APK)"
+          name: "ASI Monitor ${{ steps.vars.outputs.tag }} (Fix Real-Time & Profile Tracking)"
           body: |
             ## 📱 ASI Monitor ${{ steps.vars.outputs.tag }} - Android APK Direct Download
 
-            ### 🚀 What's New in v1.2.0:
-            - **Pure Black AMOLED Theme**: Engineered with inky true black backgrounds (#000000), battery-saving OLED contrast, and sleek neon cyan/emerald accents.
-            - **Streamlined Minimalist Header**: Removed header logo and cluttered buttons. Only the Live Refresh and Notifications buttons remain in the header; everything else is accessible via the hamburger drawer.
-            - **2-Second Real-Time Heartbeat**: Added ultra-fast 2-second polling refresh interval in settings for immediate follower updates.
-            - **Powerhouse NOTES App**: Renamed "Keep Notes" to "NOTES" (description removed). Added Category/Tag filtering, Interactive To-Do Checklists with completion progress bars, AMOLED color palettes, and JSON backup export/import.
-            - **Interactive Analytics Graph View**: Comprehensive analytics dashboard featuring an interactive SVG follower growth trajectory curve, audience share comparison chart, and performance leaderboard.
-            - **Mobile-First Android APK 1.2.0**: Validated with Playwright test suite for flawless mobile rendering and zero horizontal clipping.
+            ### 🚀 What's Fixed in v1.2.1 (Fix Real-Time):
+            - **Profile & Page Link Access Fixed**: Replaced the deprecated/broken `plugins/page.php` single endpoint with direct browser-header fetching (`m.facebook.com` + `www.facebook.com` + embed fallback) so pasted profile links (`profile.php?id=...`, `/people/...`, `/share/...`, `m.facebook.com`, `web.facebook.com`, and vanity profiles) resolve reliably.
+            - **Profile Metadata Preservation**: When a personal profile hides its public follower count, ASI Monitor still accesses and pre-fills the real profile name, Facebook avatar, verified status, and canonical URL without React modal crashes.
+            - **Real-Time Tracking Engine Restored**: Fixed the polling loop so live follower checks run cleanly without overlapping timers, sync immediately on startup, maintain accurate 24-hour growth deltas, log live follower changes in Activity Alerts, and honor the Real-Time Growth Engine setting.
+            - **Backend & Playwright Scraper Upgraded**: Fast direct HTTP extraction first with clean Playwright fallback and zero fake simulated counts.
 
             ### 📥 Download & Install:
             - Download **`ASI-Monitor-${{ steps.vars.outputs.tag }}.apk`** (or `app-debug.apk`) below directly to your phone.

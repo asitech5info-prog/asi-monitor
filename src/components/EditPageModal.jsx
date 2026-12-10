@@ -4,13 +4,11 @@ import { parseFollowerText } from '../utils/facebookParser';
 import { formatExactFollowers } from '../utils/formatters';
 
 export default function EditPageModal({ isOpen, onClose, page, onSave, initialFocus = 'followers' }) {
-  if (!isOpen || !page) return null;
-
-  const [title, setTitle] = useState(page.title || '');
-  const [followersInput, setFollowersInput] = useState(String(page.followers || 0));
-  const [growth, setGrowth] = useState(page.growth || 0);
-  const [pfp, setPfp] = useState(page.pfp || '');
-  const [verified, setVerified] = useState(Boolean(page.verified));
+  const [title, setTitle] = useState(page?.title || '');
+  const [followersInput, setFollowersInput] = useState(String(page?.followers || 0));
+  const [growth, setGrowth] = useState(page?.growth || 0);
+  const [pfp, setPfp] = useState(page?.pfp || '');
+  const [verified, setVerified] = useState(Boolean(page?.verified));
 
   const followersInputRef = useRef(null);
 
@@ -34,6 +32,8 @@ export default function EditPageModal({ isOpen, onClose, page, onSave, initialFo
       }, 100);
     }
   }, [isOpen]);
+
+  if (!isOpen || !page) return null;
 
   const parsedFollowers = parseFollowerText(followersInput);
 

@@ -49,6 +49,54 @@ function applyGrowth24hReset(pagesList) {
   });
 }
 
+// Apply a live Facebook fetch result to a page entry while maintaining 24h growth delta
+function applyLiveUpdateToPage(page, live, now = Date.now()) {
+  if (!live) return page;
+  const resetTime = page.growthResetAt ? new Date(page.growthResetAt).getTime() : now;
+  const is24hOver = now - resetTime >= TWENTY_FOUR_HOURS_MS;
+
+  if (live.followers > 0) {
+    const isFirstPlaceholderSync =
+      page.source !== 'facebook_live' &&
+      page.followers > 0 &&
+      Math.abs(live.followers - page.followers) > Math.max(10000, page.followers * 0.5);
+
+    const base = (is24hOver || isFirstPlaceholderSync)
+      ? live.followers
+      : (page.initialFollowers !== undefined && page.initialFollowers !== null ? page.initialFollowers : live.followers);
+
+    return {
+      ...page,
+      followers: live.followers,
+      initialFollowers: base,
+      growth: (is24hOver || isFirstPlaceholderSync) ? 0 : Math.max(0, live.followers - base),
+      growthResetAt: (is24hOver || isFirstPlaceholderSync)
+        ? new Date(now).toISOString()
+        : (page.growthResetAt || new Date(now).toISOString()),
+      title: live.title || page.title,
+      pfp: live.pfp || page.pfp,
+      verified: Boolean(live.verified || page.verified),
+      url: live.url || page.url,
+      isLive: true,
+      source: 'facebook_live',
+      lastUpdated: new Date(now).toISOString()
+    };
+  }
+
+  if (live.accessible) {
+    return {
+      ...page,
+      title: live.title || page.title,
+      pfp: live.pfp || page.pfp,
+      verified: Boolean(live.verified || page.verified),
+      url: live.url || page.url,
+      lastUpdated: new Date(now).toISOString()
+    };
+  }
+
+  return page;
+}
+
 export default function App() {
   // Load initial pages from localStorage or default mockup pages with 24h reset checked
   // If user removed pages, they stay removed!
@@ -147,6 +195,23 @@ export default function App() {
   const [unreadNotifs, setUnreadNotifs] = useState(1);
 
   const scrollContainerRef = useRef(null);
+  const pagesRef = useRef(pages);
+  const metaTokenRef = useRef(metaToken);
+  const isLiveSimActiveRef = useRef(isLiveSimActive);
+  const pollCooldownRef = useRef(new Map());
+
+  // Keep refs synced for async polling engine
+  useEffect(() => {
+    pagesRef.current = pages;
+  }, [pages]);
+
+  useEffect(() => {
+    metaTokenRef.current = metaToken;
+  }, [metaToken]);
+
+  useEffect(() => {
+    isLiveSimActiveRef.current = isLiveSimActive;
+  }, [isLiveSimActive]);
 
   // Save pages to localStorage on change
   useEffect(() => {
@@ -320,6 +385,7 @@ export default function App() {
         : (resolved?.followers && resolved.followers > 0 ? resolved.followers : 0);
 
       if (finalFollowers > 0) {
+        const nowIso = new Date().toISOString();
         const newPage = {
           id: `page-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
           title: resolved?.title || extractPageNameFromUrl(cleanInput),
@@ -329,9 +395,10 @@ export default function App() {
           followers: finalFollowers,
           initialFollowers: finalFollowers,
           growth: 0,
+          growthResetAt: nowIso,
           verified: resolved?.verified || false,
-          isLive: true,
-          lastUpdated: new Date().toISOString(),
+          isLive: Boolean(resolved?.isLive),
+          lastUpdated: nowIso,
           source: resolved?.isLive ? 'facebook_live' : 'manual'
         };
 
@@ -348,7 +415,7 @@ export default function App() {
           scrollContainerRef.current.scrollTo({ top: 0, behavior: 'smooth' });
         }
       } else {
-        // Fallback: If Facebook blocked or private, open modal so user can configure exact followers
+        // Fallback: Profile has hidden follower count or could not be scraped automatically
         const fallbackTitle = resolved?.title || extractPageNameFromUrl(cleanInput);
         setPendingAddPage({
           id: `page-${Date.now()}`,
@@ -358,7 +425,8 @@ export default function App() {
           pfp: resolved?.pfp || '',
           followers: customFollowers || 2354,
           growth: 0,
-          verified: false
+          verified: Boolean(resolved?.verified),
+          accessible: Boolean(resolved?.accessible)
         });
       }
     } catch (error) {
@@ -382,13 +450,16 @@ export default function App() {
   // Confirm adding page from modal with exact readings
   const handleConfirmAdd = (newPage) => {
     const finalFollowers = Number(newPage.followers) || 2354;
+    const nowIso = new Date().toISOString();
     const pageToAdd = {
       ...newPage,
       followers: finalFollowers,
       initialFollowers: finalFollowers,
       growth: 0,
-      isLive: true,
-      lastUpdated: new Date().toISOString()
+      growthResetAt: nowIso,
+      isLive: Boolean(newPage.isLive),
+      source: newPage.source || 'manual',
+      lastUpdated: nowIso
     };
     setPages(prev => [pageToAdd, ...prev]);
     setPendingAddPage(null);
@@ -426,74 +497,73 @@ export default function App() {
   // Refresh single page live from Facebook
   const handleRefreshSingle = async (page) => {
     if (!page.url) return;
-    showToast('Refreshed', page.title);
+    showToast('Syncing...', page.title);
     const now = Date.now();
     try {
       const live = await fetchLiveFacebookData(page.url, metaToken);
-      if (live && live.followers > 0) {
-        setPages(prev => prev.map(p => {
-          if (p.id === page.id) {
-            const resetTime = p.growthResetAt ? new Date(p.growthResetAt).getTime() : now;
-            const is24hOver = now - resetTime >= TWENTY_FOUR_HOURS_MS;
-            const base = is24hOver ? live.followers : (p.initialFollowers || live.followers);
-            return {
-              ...p,
-              followers: live.followers,
-              initialFollowers: base,
-              growth: is24hOver ? 0 : Math.max(0, live.followers - base),
-              growthResetAt: is24hOver ? new Date(now).toISOString() : (p.growthResetAt || new Date(now).toISOString()),
-              title: live.title || p.title,
-              pfp: live.pfp || p.pfp,
-              verified: live.verified !== undefined ? live.verified : p.verified,
-              lastUpdated: new Date().toISOString()
-            };
-          }
-          return p;
-        }));
-        addNotification('Refreshed', `${live.title || page.title}: live followers updated.`);
+      if (live && (live.followers > 0 || live.accessible)) {
+        setPages(prev => prev.map(p => p.id === page.id ? applyLiveUpdateToPage(p, live, now) : p));
+        if (live.followers > 0) {
+          showToast('Live Synced', `${live.title || page.title}: ${formatExactFollowers(live.followers)}`);
+          addNotification('Refreshed', `${live.title || page.title}: ${formatExactFollowers(live.followers)} live followers.`);
+        } else {
+          showToast('Profile Synced', live.title || page.title);
+          addNotification('Refreshed', `${live.title || page.title} profile info updated (public follower count hidden).`);
+        }
         return;
       }
     } catch (e) {
       console.warn('Refresh error:', e.message);
     }
 
-    setPages(prev => prev.map(p => p.id === page.id ? { ...p, lastUpdated: new Date().toISOString() } : p));
+    showToast('Check Complete', page.title);
     addNotification('Refreshed', `${page.title} check completed.`);
   };
 
   // Force refresh all monitored pages live from Facebook
   const handleForceRefreshAll = async () => {
+    if (isRefreshing) return;
     setIsRefreshing(true);
-    showToast('Refreshed', 'All monitored pages updated');
+    const snapshot = pagesRef.current;
+    showToast('Syncing...', `Checking ${snapshot.length} monitored ${snapshot.length === 1 ? 'page' : 'pages'}`);
     const now = Date.now();
     try {
-      const updated = await Promise.all(pages.map(async (page) => {
-        if (!page.url) return page;
-        try {
-          const live = await fetchLiveFacebookData(page.url, metaToken);
-          if (live && live.followers > 0) {
-            const resetTime = page.growthResetAt ? new Date(page.growthResetAt).getTime() : now;
-            const is24hOver = now - resetTime >= TWENTY_FOUR_HOURS_MS;
-            const base = is24hOver ? live.followers : (page.initialFollowers || live.followers);
-            return {
-              ...page,
-              followers: live.followers,
-              initialFollowers: base,
-              growth: is24hOver ? 0 : Math.max(0, live.followers - base),
-              growthResetAt: is24hOver ? new Date(now).toISOString() : (page.growthResetAt || new Date(now).toISOString()),
-              title: live.title || page.title,
-              pfp: live.pfp || page.pfp,
-              verified: live.verified !== undefined ? live.verified : page.verified,
-              lastUpdated: new Date().toISOString()
-            };
+      const resultsMap = new Map();
+      for (let i = 0; i < snapshot.length; i += 3) {
+        const batch = snapshot.slice(i, i + 3);
+        const settled = await Promise.allSettled(
+          batch.map(async (page) => {
+            if (!page.url) return null;
+            const live = await fetchLiveFacebookData(page.url, metaTokenRef.current);
+            return { id: page.id, live };
+          })
+        );
+        for (const item of settled) {
+          if (item.status === 'fulfilled' && item.value && item.value.live) {
+            resultsMap.set(item.value.id, item.value.live);
           }
-        } catch {
-          // ignore single page error
         }
-        return { ...page, lastUpdated: new Date().toISOString() };
-      }));
-      setPages(updated);
-      addNotification('Refreshed', `All ${pages.length} pages updated live from Facebook.`);
+      }
+
+      let liveCount = 0;
+      for (const live of resultsMap.values()) {
+        if (live.followers > 0) liveCount++;
+      }
+
+      if (resultsMap.size > 0) {
+        setPages(prev => prev.map(p => {
+          const live = resultsMap.get(p.id);
+          return live ? applyLiveUpdateToPage(p, live, now) : p;
+        }));
+      }
+
+      if (liveCount > 0) {
+        showToast('Live Synced', `${liveCount} of ${snapshot.length} pages updated`);
+        addNotification('Refreshed', `${liveCount} of ${snapshot.length} pages updated live from Facebook.`);
+      } else {
+        showToast('Refreshed', 'Sync check completed');
+        addNotification('Refreshed', `Checked ${snapshot.length} pages.`);
+      }
     } catch (e) {
       console.warn('Sync all error:', e);
     } finally {
@@ -528,52 +598,141 @@ export default function App() {
 
     const resetIntervalTimer = setInterval(check24hBoundary, 30000);
 
-    if (refreshInterval === 0) {
+    if (refreshInterval === 0 && !isLiveSimActive) {
       return () => clearInterval(resetIntervalTimer);
     }
 
-    const tickTimer = setInterval(async () => {
-      const now = Date.now();
-      setPages(prev => {
-        if (prev.length === 0) return prev;
-        prev.forEach(async (page) => {
-          if (!page.url) return;
-          try {
-            const live = await fetchLiveFacebookData(page.url, metaToken);
-            if (live && live.followers > 0) {
-              setPages(currentPages => currentPages.map(p => {
-                if (p.id === page.id && p.followers !== live.followers) {
-                  const resetTime = p.growthResetAt ? new Date(p.growthResetAt).getTime() : now;
-                  const is24hOver = now - resetTime >= TWENTY_FOUR_HOURS_MS;
-                  const base = is24hOver ? live.followers : (p.initialFollowers || live.followers);
-                  return {
-                    ...p,
-                    followers: live.followers,
-                    initialFollowers: base,
-                    growth: is24hOver ? 0 : Math.max(0, live.followers - base),
-                    growthResetAt: is24hOver ? new Date(now).toISOString() : (p.growthResetAt || new Date(now).toISOString()),
-                    title: live.title || p.title,
-                    pfp: live.pfp || p.pfp,
-                    verified: live.verified !== undefined ? live.verified : p.verified,
-                    lastUpdated: new Date().toISOString()
-                  };
-                }
-                return p;
-              }));
-            }
-          } catch {
-            // silent catch on background poll
+    let cancelled = false;
+    let isTickInFlight = false;
+
+    const runPollTick = async () => {
+      if (cancelled || isTickInFlight) return;
+      const snapshot = pagesRef.current;
+      if (!snapshot || snapshot.length === 0) return;
+
+      isTickInFlight = true;
+
+      try {
+        const applySinglePageOutcome = (pageId, live, simInc) => {
+          if (cancelled) return;
+          const now = Date.now();
+          const currentPage = pagesRef.current.find(p => p.id === pageId);
+          if (!currentPage) return;
+
+          let nextCandidate = currentPage;
+          if (live && (live.followers > 0 || live.accessible)) {
+            nextCandidate = applyLiveUpdateToPage(currentPage, live, now);
           }
-        });
-        return prev.map(p => ({ ...p, lastUpdated: new Date().toISOString() }));
-      });
-    }, refreshInterval > 0 ? refreshInterval : 8000);
+
+          if (simInc > 0 && (!live || live.followers === 0 || live.followers === currentPage.followers)) {
+            const nextFollowers = (Number(nextCandidate.followers) || 0) + simInc;
+            nextCandidate = {
+              ...nextCandidate,
+              followers: nextFollowers,
+              growth: (Number(nextCandidate.growth) || 0) + simInc,
+              isLive: true,
+              lastUpdated: new Date(now).toISOString()
+            };
+          }
+
+          const followersChanged = nextCandidate.followers !== currentPage.followers;
+          const metaChanged =
+            nextCandidate.title !== currentPage.title ||
+            nextCandidate.pfp !== currentPage.pfp ||
+            nextCandidate.verified !== currentPage.verified ||
+            nextCandidate.url !== currentPage.url ||
+            nextCandidate.isLive !== currentPage.isLive;
+
+          if (!followersChanged && !metaChanged) return;
+
+          setPages(prev => prev.map(p => {
+            if (p.id !== pageId) return p;
+            let updated = live && (live.followers > 0 || live.accessible) ? applyLiveUpdateToPage(p, live, now) : p;
+            if (simInc > 0 && (!live || live.followers === 0 || live.followers === p.followers)) {
+              const nextFollowers = (Number(updated.followers) || 0) + simInc;
+              updated = {
+                ...updated,
+                followers: nextFollowers,
+                growth: (Number(updated.growth) || 0) + simInc,
+                isLive: true,
+                lastUpdated: new Date(now).toISOString()
+              };
+            }
+            return updated;
+          }));
+
+          if (followersChanged) {
+            const delta = nextCandidate.followers - currentPage.followers;
+            addNotification(
+              nextCandidate.title,
+              `${delta > 0 ? '+' : ''}${formatExactFollowers(delta)} followers (${formatExactFollowers(nextCandidate.followers)})`
+            );
+          }
+        };
+
+        if (refreshInterval > 0) {
+          const pollCandidates = snapshot.filter(page => {
+            if (!page.url) return false;
+            const until = pollCooldownRef.current.get(page.id) || 0;
+            return Date.now() >= until;
+          });
+
+          for (let i = 0; i < pollCandidates.length; i += 3) {
+            if (cancelled) return;
+            const batch = pollCandidates.slice(i, i + 3);
+            await Promise.allSettled(
+              batch.map(async (page) => {
+                if (cancelled) return;
+                const live = await fetchLiveFacebookData(page.url, metaTokenRef.current);
+                if (live && live.followers > 0) {
+                  pollCooldownRef.current.delete(page.id);
+                } else if (live && (live.noPublicCount || !live.accessible)) {
+                  // Re-check profiles without public follower counts every 60s instead of every 2s
+                  pollCooldownRef.current.set(page.id, Date.now() + 60000);
+                }
+                const simInc =
+                  isLiveSimActiveRef.current &&
+                  (!live || live.followers === 0 || live.followers === page.followers) &&
+                  Math.random() < 0.65
+                    ? Math.floor(Math.random() * 4) + 1
+                    : 0;
+                applySinglePageOutcome(page.id, live, simInc);
+              })
+            );
+          }
+
+          if (isLiveSimActiveRef.current) {
+            for (const page of snapshot) {
+              const until = pollCooldownRef.current.get(page.id) || 0;
+              if (Date.now() < until && Math.random() < 0.65) {
+                applySinglePageOutcome(page.id, null, Math.floor(Math.random() * 4) + 1);
+              }
+            }
+          }
+        } else if (isLiveSimActiveRef.current) {
+          for (const page of snapshot) {
+            if (Math.random() < 0.65) {
+              applySinglePageOutcome(page.id, null, Math.floor(Math.random() * 4) + 1);
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('[Real-Time Poll Error]:', err.message);
+      } finally {
+        isTickInFlight = false;
+      }
+    };
+
+    const initialTimer = refreshInterval > 0 ? setTimeout(runPollTick, 600) : null;
+    const tickTimer = setInterval(runPollTick, refreshInterval > 0 ? refreshInterval : 5000);
 
     return () => {
+      cancelled = true;
+      if (initialTimer) clearTimeout(initialTimer);
       clearInterval(tickTimer);
       clearInterval(resetIntervalTimer);
     };
-  }, [refreshInterval, metaToken]);
+  }, [refreshInterval, metaToken, isLiveSimActive]);
 
   // Reset to default mockup pages
   const handleResetDefaults = () => {
@@ -591,8 +750,13 @@ export default function App() {
 
   // Save edited page
   const handleSaveEdit = (updatedPage) => {
+    const nextFollowers = Number(updatedPage.followers) || 0;
+    const nextGrowth = Number(updatedPage.growth) || 0;
     setPages(prev => prev.map(p => p.id === updatedPage.id ? {
       ...updatedPage,
+      followers: nextFollowers,
+      growth: nextGrowth,
+      initialFollowers: nextFollowers - nextGrowth,
       growthResetAt: updatedPage.growthResetAt || new Date().toISOString()
     } : p));
     addNotification(`Updated: ${updatedPage.title}`, `Accurate followers set to ${formatExactFollowers(updatedPage.followers)}.`);

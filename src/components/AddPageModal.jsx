@@ -1,26 +1,28 @@
 import React, { useState, useEffect } from 'react';
-import { X, Plus, CheckCircle2, Users, Sparkles } from 'lucide-react';
+import { X, Plus, CheckCircle2, Users, Sparkles, Info } from 'lucide-react';
 import { formatExactFollowers } from '../utils/formatters';
 import { parseFollowerText } from '../utils/facebookParser';
 
 export default function AddPageModal({ isOpen, onClose, initialData, onConfirmAdd }) {
-  if (!isOpen || !initialData) return null;
-
-  const [title, setTitle] = useState(initialData.title || '');
-  const [url, setUrl] = useState(initialData.url || '');
-  const [followersInput, setFollowersInput] = useState(String(initialData.followers !== undefined && initialData.followers > 0 ? initialData.followers : 2354));
-  const [pfp, setPfp] = useState(initialData.pfp || '');
-  const [verified, setVerified] = useState(Boolean(initialData.verified));
+  const [title, setTitle] = useState('');
+  const [url, setUrl] = useState('');
+  const [followersInput, setFollowersInput] = useState('2354');
+  const [pfp, setPfp] = useState('');
+  const [verified, setVerified] = useState(false);
 
   useEffect(() => {
     if (initialData) {
       setTitle(initialData.title || '');
       setUrl(initialData.url || '');
-      setFollowersInput(String(initialData.followers !== undefined && initialData.followers > 0 ? initialData.followers : 2354));
+      setFollowersInput(
+        String(initialData.followers !== undefined && initialData.followers > 0 ? initialData.followers : 2354)
+      );
       setPfp(initialData.pfp || '');
       setVerified(Boolean(initialData.verified));
     }
   }, [initialData]);
+
+  if (!isOpen || !initialData) return null;
 
   const parsedFollowers = parseFollowerText(followersInput);
 
@@ -56,6 +58,29 @@ export default function AddPageModal({ isOpen, onClose, initialData, onConfirmAd
           >
             <X size={16} />
           </button>
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '8px 12px',
+            borderRadius: '12px',
+            marginBottom: '12px',
+            fontSize: '0.76rem',
+            lineHeight: 1.35,
+            background: initialData.accessible ? 'rgba(0, 229, 255, 0.08)' : 'rgba(245, 158, 11, 0.1)',
+            border: `1px solid ${initialData.accessible ? 'rgba(0, 229, 255, 0.25)' : 'rgba(245, 158, 11, 0.3)'}`,
+            color: initialData.accessible ? '#bae6fd' : '#fde68a'
+          }}
+        >
+          <Info size={15} style={{ flexShrink: 0 }} />
+          <span>
+            {initialData.accessible
+              ? 'Profile loaded from Facebook! Public follower count is hidden on this profile — confirm or enter the follower count below.'
+              : 'Could not auto-detect public follower count. Confirm details and enter the current follower count below.'}
+          </span>
         </div>
 
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
